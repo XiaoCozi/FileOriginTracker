@@ -20,7 +20,7 @@ use std::io::Write;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use file_origin_tracker_shell::{config, db, etw, shell_menu, storage, tray};
+use file_origin_tracker_shell::{config, db, etw, settings, shell_menu, storage, tray, watchdog};
 
 /// 简单的文件日志器：把日志写入数据目录下的 `file_origin_tracker.log`。
 ///
@@ -333,8 +333,61 @@ fn restart_as_admin() {
     }
 }
 
+/// 原生崩溃日志路径（安装崩溃处理器时设置，崩溃发生时只读不分配）。
+static CRASH_LOG_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// 安装“未处理异常过滤器”：原生代码崩溃时把异常信息写入 `crash.log`。
+///
+/// Rust 的 panic hook 只能记录 Rust 层面的 panic；如果是 Win32 API、SQLite
+/// 或 ETW 回调里的原生访问冲突，进程会直接消失，什么都留不下。
+/// 这里用 Windows 的 SetUnhandledExceptionFilter 在系统结束进程前记下
+/// 异常码和出错地址，下次打开日志就能知道“什么时候、在哪里消失的”。
+fn install_crash_handler(data_dir: &std::path::Path) {
+    use windows::Win32::System::Diagnostics::Debug::{
+        SetUnhandledExceptionFilter, EXCEPTION_POINTERS,
+    };
+
+    let _ = CRASH_LOG_PATH.set(data_dir.join("crash.log"));
+
+    unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
+        if let Some(path) = CRASH_LOG_PATH.get() {
+            let (code, address) = if info.is_null() {
+                (0u32, 0usize)
+            } else {
+                let record = (*info).ExceptionRecord;
+                if record.is_null() {
+                    (0u32, 0usize)
+                } else {
+                    (
+                        (*record).ExceptionCode.0 as u32,
+                        (*record).ExceptionAddress as usize,
+                    )
+                }
+            };
+            let seconds = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+            let line = format!(
+                "{} [CRASH] 未处理异常 异常码=0x{:08X} 出错地址=0x{:X}\n",
+                seconds, code, address
+            );
+            if let Ok(mut file) = File::options().create(true).append(true).open(path) {
+                let _ = file.write_all(line.as_bytes());
+                let _ = file.flush();
+            }
+        }
+        // 0 = EXCEPTION_CONTINUE_SEARCH：交给系统继续按默认流程处理（结束进程并生成错误报告）。
+        0
+    }
+
+    unsafe {
+        SetUnhandledExceptionFilter(Some(filter));
+    }
+}
+
 fn main() -> Result<()> {
-    // 0. 注册 panic hook，把崩溃信息写入日志（panic=abort 时也能在终止前记录）。
+    // 0. 注册 panic hook，把崩溃信息写入日志（即使线程 panic 也能在日志里留下记录）。
     std::panic::set_hook(Box::new(|info| {
         let location = info
             .location()
@@ -348,6 +401,15 @@ fn main() -> Result<()> {
             .unwrap_or_else(|| "<no message>".to_string());
         log::error!("[PANIC] {} - {}", location, msg);
     }));
+
+    // 先取出命令行参数：看门狗子进程要在初始化日志、提权之前就处理，
+    // 否则它会重复写主日志、又去创建新的看门狗。
+    let arguments: Vec<String> = std::env::args().collect();
+    if watchdog::is_watchdog_invocation(&arguments) {
+        // 看门狗模式：只负责等待主进程并在异常退出后拉起它，不启动托盘/ETW。
+        watchdog::run_watchdog();
+        return Ok(());
+    }
 
     // 1. 初始化文件日志（必须在所有日志调用之前）。
     let data_dir = match config::Config::default_data_dir() {
@@ -370,9 +432,11 @@ fn main() -> Result<()> {
 
     info!("=== File Origin Tracker 启动 ===");
 
+    // 安装原生崩溃处理器：之后如果发生访问冲突等原生崩溃，会记录到 crash.log。
+    install_crash_handler(&data_dir);
+
     // 2. 兼容旧版静态菜单的命令：`程序.exe shell-menu "文件路径"`
     // 该模式只查询并弹窗，不启动托盘和 ETW，也不需要管理员权限。
-    let arguments: Vec<String> = std::env::args().collect();
     if arguments.get(1).map(String::as_str) == Some("shell-menu") {
         if let Some(target_path) = arguments.get(2) {
             shell_menu::handle_shell_menu(target_path)?;
@@ -457,6 +521,15 @@ fn main() -> Result<()> {
     };
     info!("数据存储目录: {}", cfg.data_dir.display());
 
+    // 5.0 运行标记 + 看门狗：
+    //     - RunningMarker 在正常退出时自动删除；下次启动发现它还在，
+    //       说明上次是异常消失（崩溃/被安全软件结束/断电），日志会给出警告。
+    //     - ensure_running 会确保看门狗子进程在运行；主进程被异常结束时
+    //       由看门狗自动重新拉起，实现后台“固化”常驻。
+    //     放在存储路径切换之后，保证两者使用同一个数据目录。
+    let _running_marker = watchdog::RunningMarker::acquire(&cfg.data_dir);
+    watchdog::ensure_running();
+
     // 5. 初始化数据库
     let db = db::Database::init(&cfg.data_dir)?;
     info!("数据库初始化完成");
@@ -480,6 +553,10 @@ fn main() -> Result<()> {
         }
     }
 
+    // 7.5 旧版开机自启（注册表 Run 项）自动迁移为任务计划：
+    //     登录时以最高权限静默启动，不会再因为 UAC 确认框没人点而启动失败。
+    settings::migrate_legacy_autostart();
+
     // 8. 按设置清理过期记录，并压缩数据库文件（只在确实删除过数据时执行）。
     match db.maintain(cfg.retention_days) {
         Ok(deleted) if deleted > 0 => info!(
@@ -491,19 +568,27 @@ fn main() -> Result<()> {
     }
 
     // 每天再自动清理一次，避免程序长期运行后数据库持续变大。
-    let maintenance_config_dir = cfg.data_dir.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_secs(24 * 3600));
-        if let Ok(config) = config::Config::load_or_default() {
-            if let Ok(db) = db::Database::init(&maintenance_config_dir) {
-                match db.maintain(config.retention_days) {
-                    Ok(deleted) if deleted > 0 => {
-                        info!("每日清理：删除 {} 条旧记录", deleted)
+        // 用 catch_unwind 包住单次维护：即使某次维护意外 panic，也只记录日志，
+        // 不会让整个后台程序退出，也不会让这个定时线程悄悄消失。
+        let outcome = std::panic::catch_unwind(|| {
+            if let Ok(config) = config::Config::load_or_default() {
+                // 每次都重新读取“当前生效”的数据目录，而不是沿用启动时的旧目录：
+                // 用户运行期间可能在设置里切换过存储位置。
+                if let Ok(db) = db::Database::init(&config.data_dir) {
+                    match db.maintain(config.retention_days) {
+                        Ok(deleted) if deleted > 0 => {
+                            info!("每日清理：删除 {} 条旧记录", deleted)
+                        }
+                        Ok(_) => {}
+                        Err(error) => warn!("每日清理失败：{:#}", error),
                     }
-                    Ok(_) => {}
-                    Err(error) => warn!("每日清理失败：{:#}", error),
                 }
             }
+        });
+        if outcome.is_err() {
+            error!("每日清理任务发生异常，将在 24 小时后重试");
         }
     });
 
@@ -532,6 +617,8 @@ fn main() -> Result<()> {
 
     // 11. 清理
     info!("正在退出...");
+    // 先通知看门狗：这次是正常退出，不要再把主程序拉起来。
+    watchdog::notify_normal_exit();
     etw::stop_monitoring();
     // 释放界面统一字体与画刷（此时窗口已经全部销毁）。
     file_origin_tracker_shell::util::release_ui_resources();

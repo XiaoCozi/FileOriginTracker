@@ -1,6 +1,6 @@
 [package]
 name = "file-origin-tracker"
-version = "0.8.1"
+version = "0.9.0"
 edition = "2021"
 authors = ["葱籽"]
 description = "后台追踪文件/文件夹来自哪个程序创建的 Windows 系统工具"
@@ -22,7 +22,10 @@ path = "src/main.rs"
 opt-level = 3           # 最高优化级别
 lto = "fat"             # 全链接时优化，减小体积
 codegen-units = 1       # 单编译单元，更优化
-panic = "abort"         # 减小 panic 处理代码
+# 使用 unwind（默认策略）：后台线程（ETW 写库、每日清理）发生 panic 时
+# 只退出那一个线程，不会把整个托盘主进程直接带崩。
+# 同时各关键线程/回调内部还会用 catch_unwind 兜底并记录日志。
+panic = "unwind"
 strip = true            # 去除调试符号，减小体积
 
 [dependencies]
@@ -33,6 +36,9 @@ windows = { version = "0.58", features = [
     "Win32_System_Registry",
     "Win32_System_ProcessStatus",
     "Win32_System_Diagnostics_Etw",
+    # 原生崩溃处理器（SetUnhandledExceptionFilter / EXCEPTION_POINTERS）
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
     "Win32_System_Time",
     "Win32_Security",

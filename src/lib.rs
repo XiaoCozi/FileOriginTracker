@@ -25,3 +25,4 @@ pub mod storage;
 pub mod theme;
 pub mod tray;
 pub mod util;
+pub mod watchdog;

@@ -18,8 +18,8 @@ use log::{error, info, warn};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -74,6 +74,13 @@ const MODIFY_THROTTLE: Duration = Duration::from_secs(1);
 /// “文件对象 -> 路径”映射的最大条目数，超过后整体清空，防止内存无限增长。
 const MAX_TRACKED_FILES: usize = 50_000;
 
+/// 待写库事件队列的最大长度（有界队列）。
+///
+/// 系统全盘文件事件非常多，如果写库线程一时跟不上（比如数据库正在清理/压缩），
+/// 无界队列会不断堆积事件把内存吃光，最终被系统或安全软件结束进程。
+/// 限制队列长度后，队列满时直接丢弃新事件，内存占用始终有上限。
+const MAX_PENDING_EVENTS: usize = 16_384;
+
 /// Write 事件负载中文件对象指针的偏移。
 ///
 /// 实测 Write(16) 的负载开头是 `FileKey`（8 字节，常见 -1 或小整数），
@@ -116,7 +123,10 @@ struct FileEvent {
 }
 
 /// ETW 回调是 C ABI，不能直接捕获 Rust 变量，所以用全局发送器转交事件。
-static EVENT_SENDER: Lazy<Mutex<Option<Sender<FileEvent>>>> = Lazy::new(|| Mutex::new(None));
+static EVENT_SENDER: Lazy<Mutex<Option<SyncSender<FileEvent>>>> = Lazy::new(|| Mutex::new(None));
+
+/// 因队列已满被丢弃的事件累计数量（用于限频日志）。
+static DROPPED_EVENTS: AtomicU64 = AtomicU64::new(0);
 
 /// 当前是否记录“新建文件/文件夹”。由启动监控时的配置决定。
 static MONITOR_CREATE: AtomicBool = AtomicBool::new(true);
@@ -260,7 +270,8 @@ pub fn start_file_tracing(db: Database, config: Config) -> Result<EtwTraceHandle
         Ordering::SeqCst,
     );
 
-    let (sender, receiver) = channel::<FileEvent>();
+    // 有界队列：队列满时 send_event 会丢弃新事件，避免内存无限膨胀。
+    let (sender, receiver) = sync_channel::<FileEvent>(MAX_PENDING_EVENTS);
     if let Ok(mut slot) = EVENT_SENDER.lock() {
         *slot = Some(sender);
     }
@@ -410,6 +421,17 @@ fn consume_events(running: Arc<AtomicBool>) -> Result<()> {
 ///   - UserData                   偏移 96
 /// 因此直接用结构体字段读取即可，无需手动偏移。
 unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
+    // 这是 C ABI 回调：一旦有 panic 跨过 FFI 边界，Rust 会直接终止整个进程。
+    // 用 catch_unwind 把意外 panic 拦在回调内部并记录日志，主程序继续运行。
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        unsafe {
+            handle_event_record(record);
+        }
+    }));
+}
+
+/// 真正处理一条 ETW 事件的逻辑（从 on_event_record 拆出来，便于 panic 隔离）。
+unsafe fn handle_event_record(record: *mut EVENT_RECORD) {
     if record.is_null() {
         return;
     }
@@ -590,13 +612,29 @@ fn send_event(pid: u32, file_path: String, action: FileAction) {
 
     if let Ok(sender) = EVENT_SENDER.lock() {
         if let Some(sender) = sender.as_ref() {
-            let _ = sender.send(FileEvent {
+            // 用有界队列 + try_send：写库线程跟不上时直接丢弃新事件，
+            // 保证内存占用有上限（丢弃的事件以后不会补记，但不会拖垮程序）。
+            match sender.try_send(FileEvent {
                 pid,
                 file_path,
                 action,
                 process_name,
                 process_path,
-            });
+            }) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    let dropped = DROPPED_EVENTS.fetch_add(1, Ordering::Relaxed) + 1;
+                    // 每丢弃 1000 条才写一次日志，避免日志被刷爆。
+                    if dropped % 1000 == 1 {
+                        warn!(
+                            "事件队列已满（上限 {} 条），累计丢弃 {} 条事件（写库速度跟不上）",
+                            MAX_PENDING_EVENTS, dropped
+                        );
+                    }
+                }
+                // 接收端已经退出（监控正在停止），忽略即可。
+                Err(TrySendError::Disconnected(_)) => {}
+            }
         }
     }
 }
@@ -759,104 +797,132 @@ fn process_events(receiver: Receiver<FileEvent>, db: Database, config: Config) {
             rules = crate::list_rules::ListRules::load(&db, &config.list_mode);
         }
 
-        let file_path = normalize_device_path(&event.file_path, &drive_mappings);
-        if file_path.is_empty() || config.should_ignore(Path::new(&file_path)) {
-            continue;
+        // 单条事件处理出错（包括意外 panic）只跳过这一条，不能让写库线程退出：
+        // 写库线程一旦退出，之后所有事件都没人写库，监控就“哑”了。
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            process_single_event(
+                &event,
+                &db,
+                &config,
+                &rules,
+                &mut process_cache,
+                &drive_mappings,
+            );
+        }));
+        if outcome.is_err() {
+            error!("处理文件事件时发生异常，已跳过该事件");
         }
+    }
+}
 
-        // 新建 / 删除事件需要区分文件还是文件夹：直接看磁盘上的真实类型。
-        // 删除时文件可能已经被移除，再看一眼数据库里记录的类型（建过文件夹的路径）。
-        let is_directory = match event.action {
-            FileAction::Create => Path::new(&file_path).is_dir(),
-            FileAction::Delete => {
-                Path::new(&file_path).is_dir() || db.path_is_known_directory(&file_path)
-            }
-            FileAction::Modify => false,
-        };
+/// 处理单条文件事件：转换路径、过滤、解析进程、写入数据库。
+///
+/// 从 `process_events` 的循环体里拆出来，方便外层用 `catch_unwind` 隔离异常。
+fn process_single_event(
+    event: &FileEvent,
+    db: &Database,
+    config: &Config,
+    rules: &crate::list_rules::ListRules,
+    process_cache: &mut HashMap<u32, (String, String)>,
+    drive_mappings: &[(String, String)],
+) {
+    let file_path = normalize_device_path(&event.file_path, drive_mappings);
+    if file_path.is_empty() || config.should_ignore(Path::new(&file_path)) {
+        return;
+    }
 
-        // 按用户勾选的监控范围过滤。
-        match event.action {
-            FileAction::Create => {
-                if is_directory && !config.monitor_create_dir {
-                    continue;
-                }
-                if !is_directory && !config.monitor_create_file {
-                    continue;
-                }
+    // 新建 / 删除事件需要区分文件还是文件夹：直接看磁盘上的真实类型。
+    // 删除时文件可能已经被移除，再看一眼数据库里记录的类型（建过文件夹的路径）。
+    let is_directory = match event.action {
+        FileAction::Create => Path::new(&file_path).is_dir(),
+        FileAction::Delete => {
+            Path::new(&file_path).is_dir() || db.path_is_known_directory(&file_path)
+        }
+        FileAction::Modify => false,
+    };
+
+    // 按用户勾选的监控范围过滤。
+    match event.action {
+        FileAction::Create => {
+            if is_directory && !config.monitor_create_dir {
+                return;
             }
-            FileAction::Modify => {
-                // 文件夹本身不是“文件修改”的监控对象：
-                // 目录的写操作（如创建/删除子项）会产生大量噪音，直接忽略。
-                if !config.monitor_modify_file {
-                    continue;
-                }
-                if Path::new(&file_path).is_dir() {
-                    continue;
-                }
-            }
-            FileAction::Delete => {
-                if is_directory && !config.monitor_delete_dir {
-                    continue;
-                }
-                if !is_directory && !config.monitor_delete_file {
-                    continue;
-                }
+            if !is_directory && !config.monitor_create_file {
+                return;
             }
         }
+        FileAction::Modify => {
+            // 文件夹本身不是“文件修改”的监控对象：
+            // 目录的写操作（如创建/删除子项）会产生大量噪音，直接忽略。
+            if !config.monitor_modify_file {
+                return;
+            }
+            if Path::new(&file_path).is_dir() {
+                return;
+            }
+        }
+        FileAction::Delete => {
+            if is_directory && !config.monitor_delete_dir {
+                return;
+            }
+            if !is_directory && !config.monitor_delete_file {
+                return;
+            }
+        }
+    }
 
-        // 解析是哪个程序做的。
-        // 删除事件有个特殊情况：cmd.exe 这类程序执行完 del / rmdir 立刻退出，
-        // 等我们处理到事件时已经查不到进程名了。为了不丢记录，
-        // 删除事件查不到程序时仍然记录，程序名标注为未知（附上 PID 便于排查）。
-        let process = match (&event.process_name, &event.process_path) {
-            (Some(name), Some(path)) => Some((name.clone(), path.clone())),
-            _ => match process_cache.get(&event.pid) {
-                Some(process) => Some(process.clone()),
-                None => {
-                    let process = ProcessInfo::from_pid(event.pid)
-                        .ok()
-                        .flatten()
-                        .map(|process| (process.name, process.path));
-                    if let Some(process) = &process {
-                        if process_cache.len() >= 1024 {
-                            process_cache.clear();
-                        }
-                        process_cache.insert(event.pid, process.clone());
-                    }
-                    process
-                }
-            },
-        };
-
-        let (process_name, process_path) = match process {
-            Some(process) => process,
+    // 解析是哪个程序做的。
+    // 删除事件有个特殊情况：cmd.exe 这类程序执行完 del / rmdir 立刻退出，
+    // 等我们处理到事件时已经查不到进程名了。为了不丢记录，
+    // 删除事件查不到程序时仍然记录，程序名标注为未知（附上 PID 便于排查）。
+    let process = match (&event.process_name, &event.process_path) {
+        (Some(name), Some(path)) => Some((name.clone(), path.clone())),
+        _ => match process_cache.get(&event.pid) {
+            Some(process) => Some(process.clone()),
             None => {
-                if event.action != FileAction::Delete {
-                    continue;
+                let process = ProcessInfo::from_pid(event.pid)
+                    .ok()
+                    .flatten()
+                    .map(|process| (process.name, process.path));
+                if let Some(process) = &process {
+                    if process_cache.len() >= 1024 {
+                        process_cache.clear();
+                    }
+                    process_cache.insert(event.pid, process.clone());
                 }
-                (format!("未知进程（PID {}）", event.pid), String::new())
+                process
             }
-        };
+        },
+    };
 
-        // 黑白名单过滤：黑名单里命中的程序/文件夹不记录，
-        // 白名单模式则只有命中的才记录。
-        if !rules.allows(&file_path, &process_path) {
-            continue;
+    let (process_name, process_path) = match process {
+        Some(process) => process,
+        None => {
+            if event.action != FileAction::Delete {
+                return;
+            }
+            (format!("未知进程（PID {}）", event.pid), String::new())
         }
+    };
 
-        let result = match event.action {
-            FileAction::Create => {
-                db.upsert_origin(&file_path, &process_name, &process_path, is_directory)
-            }
-            FileAction::Modify => db.upsert_modification(&file_path, &process_name, &process_path),
-            FileAction::Delete => {
-                db.upsert_deletion(&file_path, &process_name, &process_path, is_directory)
-            }
-        };
+    // 黑白名单过滤：黑名单里命中的程序/文件夹不记录，
+    // 白名单模式则只有命中的才记录。
+    if !rules.allows(&file_path, &process_path) {
+        return;
+    }
 
-        if let Err(error) = result {
-            error!("写入文件来源记录失败：{:#}", error);
+    let result = match event.action {
+        FileAction::Create => {
+            db.upsert_origin(&file_path, &process_name, &process_path, is_directory)
         }
+        FileAction::Modify => db.upsert_modification(&file_path, &process_name, &process_path),
+        FileAction::Delete => {
+            db.upsert_deletion(&file_path, &process_name, &process_path, is_directory)
+        }
+    };
+
+    if let Err(error) = result {
+        error!("写入文件来源记录失败：{:#}", error);
     }
 }
 

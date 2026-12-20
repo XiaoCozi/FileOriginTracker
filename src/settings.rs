@@ -2,7 +2,8 @@
 //!
 //! 提供以下可调整项：
 //! 1. 记录保留天数：超过天数的旧记录会在启动时和每天自动清理，并压缩数据库
-//! 2. 开机自动启动：写入当前用户的注册表 Run 项，登录后自动运行本程序
+//! 2. 开机自动启动：注册“登录时以最高权限运行”的任务计划，登录后自动在后台记录；
+//!    旧版写入的 HKCU Run 项仍然兼容，保存设置时会自动迁移到任务计划
 //! 3. 文件监控（三个独立开关）：创建文件、创建文件夹、修改文件。
 //!    全部关闭后完全停止 ETW 会话。
 //! 4. 资源管理器右键菜单的注册 / 注销（原先放在托盘菜单里）
@@ -12,8 +13,10 @@
 
 use anyhow::Result;
 use std::ffi::c_void;
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
@@ -23,9 +26,10 @@ use windows::Win32::Graphics::Gdi::{SetBkColor, SetTextColor};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+    KEY_QUERY_VALUE, KEY_WRITE, REG_SZ,
 };
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::Shell::{
     SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
     BROWSEINFOW,
@@ -100,9 +104,25 @@ const ID_DATA_PATH_LABEL: usize = 2031;
 const ID_SWITCH_STATUS_LABEL: usize = 2032;
 const ID_PREVIOUS_PATH_EDIT: usize = 2033;
 
-/// 开机自启使用的注册表位置：当前用户登录时自动运行。
+/// 旧版开机自启使用的注册表位置：当前用户登录时自动运行。
+///
+/// 这种方式启动出来的是普通权限进程，程序还得再弹一次 UAC 提权框；
+/// 如果用户没确认 UAC，程序就直接退出了。现在改为任务计划方式，
+/// 这里保留常量用于兼容和清理旧版写入的值。
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE_NAME: &str = "FileOriginTracker";
+
+/// 开机自启使用的 Windows 任务计划名称。
+///
+/// 任务计划可以设置为“登录时以最高权限运行”（schtasks 的 `/RL HIGHEST`），
+/// 登录后直接以管理员身份静默启动，不会弹出 UAC 确认框。
+const AUTOSTART_TASK_NAME: &str = "FileOriginTracker";
+
+/// 任务计划是否存在：0 = 还没查过，1 = 存在，2 = 不存在。
+///
+/// 查询任务需要启动一次 schtasks.exe，速度比较慢，所以查过之后缓存结果；
+/// 保存自启选项时也会同步更新这个缓存。
+static AUTOSTART_TASK_STATE: AtomicU8 = AtomicU8::new(0);
 
 static SETTINGS_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -1525,20 +1545,122 @@ fn show_warning(text: &str) {
 
 /// 查询当前用户是否已经设置了开机自启。
 fn autostart_enabled() -> bool {
-    read_registry_string(RUN_KEY, RUN_VALUE_NAME).is_some()
+    // 旧版写在 HKCU Run 项里：读注册表很快，优先检查。
+    if read_registry_string(RUN_KEY, RUN_VALUE_NAME).is_some() {
+        return true;
+    }
+    // 新版写在任务计划里。
+    autostart_task_exists()
 }
 
 /// 写入或删除开机自启项。
 fn set_autostart(enabled: bool) -> Result<()> {
     if !enabled {
+        // 删除任务计划（任务不存在时 schtasks 会返回失败，忽略即可）。
+        delete_autostart_task();
+        // 兼容旧版：同时清掉注册表 Run 项。
         delete_registry_value(RUN_KEY, RUN_VALUE_NAME)?;
         return Ok(());
     }
 
     let exe = std::env::current_exe()?;
-    // 带引号，避免路径中有空格时被系统拆开。
-    let command = format!("\"{}\"", exe.to_string_lossy());
-    write_registry_string(RUN_KEY, RUN_VALUE_NAME, &command)
+    create_autostart_task(&exe)?;
+    // 清掉旧版 Run 项：否则任务计划和 Run 项会各启动一次，
+    // 虽然单实例保护会拦住重复进程，但 Run 项还会多弹一次 UAC 提权框。
+    let _ = delete_registry_value(RUN_KEY, RUN_VALUE_NAME);
+    Ok(())
+}
+
+/// 如果检测到旧版注册表 Run 自启项，自动迁移为“登录时最高权限运行”的任务计划。
+///
+/// 旧方式每次开机都会先启动普通权限进程，再弹出 UAC 提权确认框；
+/// 用户没点确认程序就直接退出了（看起来像没启动/闪退）。
+/// 主程序以管理员身份启动时调用一次即可完成迁移，不需要用户手动重新保存设置。
+pub fn migrate_legacy_autostart() {
+    // 没有旧版 Run 项就什么都不做（新版任务计划或用户本来就没开自启）。
+    if read_registry_string(RUN_KEY, RUN_VALUE_NAME).is_none() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    match create_autostart_task(&exe) {
+        Ok(()) => {
+            let _ = delete_registry_value(RUN_KEY, RUN_VALUE_NAME);
+            log::info!(
+                "开机自启已从注册表 Run 项迁移为任务计划（登录时以最高权限运行，不再弹 UAC）"
+            );
+        }
+        Err(error) => {
+            log::warn!("迁移开机自启到任务计划失败，继续使用原注册表方式：{:#}", error);
+        }
+    }
+}
+
+/// 查询任务计划里是否已经有开机自启任务。
+fn autostart_task_exists() -> bool {
+    let cached = AUTOSTART_TASK_STATE.load(Ordering::SeqCst);
+    if cached != 0 {
+        return cached == 1;
+    }
+
+    let exists = Command::new("schtasks.exe")
+        .args(["/Query", "/TN", AUTOSTART_TASK_NAME])
+        // 不弹出黑色控制台窗口。
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false);
+    AUTOSTART_TASK_STATE.store(if exists { 1 } else { 2 }, Ordering::SeqCst);
+    exists
+}
+
+/// 创建“登录时以最高权限运行”的开机自启任务。
+///
+/// `/SC ONLOGON`：用户登录时触发；
+/// `/RL HIGHEST`：以最高权限（管理员）运行，不弹 UAC；
+/// `/F`：同名任务已存在时直接覆盖。
+fn create_autostart_task(exe: &std::path::Path) -> Result<()> {
+    // /TR 参数里的程序路径带空格时必须用引号包起来。
+    let command_text = format!("\"{}\"", exe.to_string_lossy());
+    let output = Command::new("schtasks.exe")
+        .args([
+            "/Create",
+            "/F",
+            "/TN",
+            AUTOSTART_TASK_NAME,
+            "/TR",
+            &command_text,
+            "/SC",
+            "ONLOGON",
+            "/RL",
+            "HIGHEST",
+        ])
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .output()
+        .map_err(|error| anyhow::anyhow!("无法运行 schtasks.exe：{error}"))?;
+
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow::anyhow!(
+            "创建开机启动任务失败：{} {}",
+            stdout.trim(),
+            stderr.trim()
+        ));
+    }
+
+    AUTOSTART_TASK_STATE.store(1, Ordering::SeqCst);
+    Ok(())
+}
+
+/// 删除开机自启任务（任务不存在时忽略错误）。
+fn delete_autostart_task() {
+    let _ = Command::new("schtasks.exe")
+        .args(["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"])
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .output();
+    AUTOSTART_TASK_STATE.store(2, Ordering::SeqCst);
 }
 
 fn read_registry_string(key_path: &str, value_name: &str) -> Option<String> {
@@ -1580,46 +1702,6 @@ fn read_registry_string(key_path: &str, value_name: &str) -> Option<String> {
         let text = String::from_utf16_lossy(wide_data);
         Some(text.trim_end_matches('\0').to_string())
     }
-}
-
-fn write_registry_string(key_path: &str, value_name: &str, value: &str) -> Result<()> {
-    let key_path_wide = wide(key_path);
-    let value_name_wide = wide(value_name);
-    let value_wide = wide(value);
-
-    unsafe {
-        let mut key = HKEY::default();
-        let status = RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(key_path_wide.as_ptr()),
-            0,
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_WRITE,
-            None,
-            &mut key,
-            None,
-        );
-        if status != windows::Win32::Foundation::ERROR_SUCCESS {
-            return Err(anyhow::anyhow!("打开注册表项失败：0x{:08X}", status.0));
-        }
-
-        let bytes =
-            std::slice::from_raw_parts(value_wide.as_ptr().cast::<u8>(), value_wide.len() * 2);
-        let status = RegSetValueExW(
-            key,
-            PCWSTR(value_name_wide.as_ptr()),
-            0,
-            REG_SZ,
-            Some(bytes),
-        );
-        let _ = RegCloseKey(key);
-
-        if status != windows::Win32::Foundation::ERROR_SUCCESS {
-            return Err(anyhow::anyhow!("写入注册表值失败：0x{:08X}", status.0));
-        }
-    }
-    Ok(())
 }
 
 fn delete_registry_value(key_path: &str, value_name: &str) -> Result<()> {

@@ -7,7 +7,8 @@
 //! 注册 / 注销右键菜单已移到“设置”窗口，避免托盘菜单过长。
 
 use anyhow::Result;
-use log::info;
+use log::{info, warn};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -18,9 +19,10 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetMessageW, InsertMenuW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
-    TrackPopupMenu, TranslateMessage, HMENU, MF_BYPOSITION, MF_STRING, MSG, SW_SHOWNORMAL,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK,
+    GetCursorPos, GetMessageW, InsertMenuW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, HMENU,
+    MF_BYPOSITION, MF_STRING, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_NULL, WM_QUERYENDSESSION,
     WM_RBUTTONUP, WM_USER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
@@ -36,6 +38,12 @@ const MENU_STATS: u32 = 1004;
 const MENU_RESTART_AS_ADMIN: u32 = 1005;
 const MENU_SETTINGS: u32 = 1006;
 const MENU_QUIT: u32 = 9999;
+
+/// 资源管理器重启后广播的 `TaskbarCreated` 消息 ID。
+///
+/// 这个 ID 不是固定常量，必须用 `RegisterWindowMessageW("TaskbarCreated")` 动态取得，
+/// 所以用原子变量保存，窗口过程收到相同消息时就知道任务栏被重建了。
+static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -66,6 +74,14 @@ impl TrayIcon {
                 GetLastError()
             }));
         }
+
+        // 注册 `TaskbarCreated` 消息：explorer.exe 重启后会广播这条消息，
+        // 收到后必须重新添加托盘图标，否则图标会从任务栏里消失（看起来像程序闪退）。
+        let taskbar_created_text = wide("TaskbarCreated");
+        let taskbar_created = unsafe {
+            RegisterWindowMessageW(PCWSTR(taskbar_created_text.as_ptr()))
+        };
+        TASKBAR_CREATED_MESSAGE.store(taskbar_created, Ordering::SeqCst);
 
         self.hwnd = unsafe {
             CreateWindowExW(
@@ -145,9 +161,56 @@ unsafe extern "system" fn window_procedure(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // 窗口过程是 C ABI：任何 panic 跨过 FFI 边界都会直接终止整个进程。
+    // 这里用 catch_unwind 兜底，异常时只记日志并交给系统默认处理，保证托盘常驻。
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        unsafe { window_procedure_inner(hwnd, message, wparam, lparam) }
+    })) {
+        Ok(result) => result,
+        Err(_) => {
+            log::error!("托盘窗口处理消息 0x{:X} 时发生异常，已忽略", message);
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+    }
+}
+
+/// 托盘窗口消息处理的真正逻辑（从 window_procedure 拆出来，便于 panic 隔离）。
+unsafe fn window_procedure_inner(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // explorer.exe 重启后会广播 TaskbarCreated：重新添加托盘图标，让图标恢复显示。
+    // 这条消息的 ID 是动态注册的，所以要先和保存的 ID 比较。
+    let taskbar_created = TASKBAR_CREATED_MESSAGE.load(Ordering::SeqCst);
+    if taskbar_created != 0 && message == taskbar_created {
+        let tray = TrayIcon { hwnd };
+        if let Err(error) = tray.add_notify_icon() {
+            warn!("任务栏重建后恢复托盘图标失败：{:#}", error);
+        }
+        return LRESULT(0);
+    }
+
     match message {
         WM_DESTROY => {
             PostQuitMessage(0);
+            LRESULT(0)
+        }
+        // 忽略 WM_CLOSE：托盘隐藏窗口只能通过托盘菜单里的“退出”关闭。
+        // 否则外部程序（或任务管理器“结束任务”）发一个关闭消息就会让主循环退出，
+        // 表现为程序莫名消失。
+        WM_CLOSE => LRESULT(0),
+        // 系统关机/注销前会先询问窗口是否允许结束会话，返回 1 表示允许。
+        WM_QUERYENDSESSION => LRESULT(1),
+        // 系统确认正在关机/注销：记录日志、通知看门狗这是正常退出（不要重新拉起），
+        // 然后结束消息循环，让 main 走正常清理流程。
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                info!("系统正在关机或注销，程序准备退出");
+                crate::watchdog::notify_normal_exit();
+                PostQuitMessage(0);
+            }
             LRESULT(0)
         }
         WM_TRAY_ICON => {
@@ -184,6 +247,8 @@ unsafe extern "system" fn window_procedure(
                     }
                 }
                 MENU_RESTART_AS_ADMIN => {
+                    // 这是用户主动重启：先通知看门狗不要拉起旧进程，新进程会自己创建看门狗。
+                    crate::watchdog::notify_normal_exit();
                     restart_as_admin();
                     let _ = DestroyWindow(hwnd);
                 }
@@ -193,6 +258,8 @@ unsafe extern "system" fn window_procedure(
                     }
                 }
                 MENU_QUIT => {
+                    // 用户主动退出：通知看门狗一起退出，避免它又把程序拉起来。
+                    crate::watchdog::notify_normal_exit();
                     let _ = DestroyWindow(hwnd);
                 }
                 _ => {}
@@ -239,6 +306,9 @@ unsafe fn show_tray_menu(hwnd: HWND) -> Result<()> {
         hwnd,
         None,
     );
+    // 标准做法：菜单关闭后给窗口发一条空消息，确保右键菜单能正确消失，
+    // 不会出现“点了别处菜单还卡在屏幕上”的情况。
+    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
     DestroyMenu(menu)?;
     Ok(())
 }

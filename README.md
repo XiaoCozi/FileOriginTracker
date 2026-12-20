@@ -324,6 +324,7 @@ src/
   list_rules.rs   黑白名单过滤规则（ETW 写库前判定是否记录）
   com.rs          右键菜单 COM 扩展（IExplorerCommand）
   shell_menu.rs   右键菜单注册/注销、单文件版 DLL 释放、双文件版定位
+  watchdog.rs     看门狗：主进程异常消失后自动拉起，正常退出/关机时不误拉起
   util.rs         路径拼接、资源管理器调用等工具函数
 tools/pack.ps1    生成双文件版 zip 与单文件版 exe
 build.rs          把 assets/app.ico 编译进 exe / dll
